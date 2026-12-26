@@ -1537,6 +1537,30 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     }
     DcStats::Timer timer{DcStats::t_resident};
 
+    // DC_RESIDENT_CHUNK_KB=N (off by default): the request grows to N KiB aligned chunks where the guest has memory,
+    // so that neighbouring buffers find their blocks bound: fewer allocations and fewer sparse binds.
+    static const u64 chunk_bytes = [] {
+        const char* env = std::getenv("DC_RESIDENT_CHUNK_KB");
+        return env ? std::bit_floor(u64(std::clamp(std::atoi(env), 0, 16384)) << 10) : u64{0};
+    }();
+    if (chunk_bytes > block_size && !host_shadow_arenas) {
+        const u64 chunk = chunk_bytes >> block_shift;
+        const u64 arena_first = arena->cpu_addr >> block_shift;
+        const u64 arena_end = arena_first + (arena->SizeBytes() >> block_shift);
+        const u64 start = std::max(first_block & ~(chunk - 1), arena_first);
+        const u64 end = std::min((last_block | (chunk - 1)) + 1, arena_end);
+        if (memory->IsValidMapping(start << block_shift, (end - start) << block_shift)) {
+            first_block = start;
+            last_block = end - 1;
+            resident_blocks = 0;
+            bind_ranges = {};
+            resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 from, u64 to) {
+                resident_blocks += to - from;
+                bind_ranges.Add({from, to});
+            });
+        }
+    }
+
     if (host_shadow_arenas) {
         // The arenas are bound to the shadow already: residency is bookkeeping. A backing's
         // offset is its first block, so base + (offset << block_shift) is the guest address's
