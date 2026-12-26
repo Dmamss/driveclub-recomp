@@ -234,6 +234,36 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
         std::printf("GPU: guard page for buffers that are read past the end: %s\n",
                     guard_memory ? "on" : "off");
     }
+
+    // DC_PREALLOC=1: one sparse arena made at start over the pages the game's buffers end up straddling
+    // (0x5080000000, 3 GiB of address space, no memory allocated), so that GetArena does not have to merge
+    // arenas during a race. DC_PREALLOC_RANGE=<address>:<size> changes the range.
+    if (const char* on = std::getenv("DC_PREALLOC"); on && on[0] == '1') {
+        u64 pre_addr = 0x5080000000ULL;
+        u64 pre_size = 0xc0000000ULL;
+        if (const char* range = std::getenv("DC_PREALLOC_RANGE"); range && range[0]) {
+            char* end = nullptr;
+            pre_addr = std::strtoull(range, &end, 0);
+            pre_size = end && *end == ':' ? std::strtoull(end + 1, nullptr, 0) : 0;
+        }
+        const u64 first_page = pre_addr >> arena_page_bits;
+        const u64 pages = pre_size >> arena_page_bits;
+        const bool usable = pages != 0 && pre_addr % arena_page_size == 0 && pre_size % arena_page_size == 0 &&
+                            pre_size <= instance.GetMaxBufferSize() && first_page < num_arena_pages &&
+                            pages <= num_arena_pages - first_page;
+        if (usable) {
+            const auto* arena = &arenas.emplace_back(instance, pre_addr, pre_size, MemoryType::Sparse);
+            GuardWholeArena(arena);
+            for (u64 page = 0; page < pages; ++page) {
+                address_space[first_page + page] = arena;
+            }
+        }
+        std::printf("GPU: DC_PREALLOC %s: address 0x%llx, size 0x%llx, pages %llu-%llu\n",
+                    usable ? "active" : "refused", static_cast<unsigned long long>(pre_addr),
+                    static_cast<unsigned long long>(pre_size), static_cast<unsigned long long>(first_page),
+                    static_cast<unsigned long long>(first_page + pages - (pages ? 1 : 0)));
+        std::fflush(stdout);
+    }
 }
 
 BufferCache::~BufferCache() {
